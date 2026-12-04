@@ -1,6 +1,6 @@
 # ESPdLib - Pure Data Engine for ESP32 (Arduino Library)
 
-ESPdLib is an Arduino library that runs the [Pure Data](https://puredata.info/) (Pd) audio engine on an ESP32 microcontroller. It wraps Pd 0.56-2 via the libpd embedding API, outputs audio over I2S, and allows real-time parameter exchange between Arduino code and Pd patches.
+ESPdLib is an Arduino library that runs the [Pure Data](https://puredata.info/) (Pd) audio engine on an ESP32 microcontroller. It wraps Pd 0.57.1 via the libpd embedding API, outputs audio over I2S, and allows real-time parameter exchange between Arduino code and Pd patches.
 
 ## What It Does
 
@@ -31,7 +31,7 @@ ESPdLib is an Arduino library that runs the [Pure Data](https://puredata.info/) 
                  ▼
 ┌─────────────────────────────────────────────────┐
 │  libpd / Pure Data Engine                       │
-│  - 78 wrapper .c files → 106 Pd source .inc     │
+│  - 78 wrapper .c files → 108 Pd source .inc     │
 │  - pd_esp32_sched.c (pthread-free scheduler)    │
 │  - pd_esp32_stubs.c (stubs for excluded files)  │
 └────────────────┬────────────────────────────────┘
@@ -50,6 +50,7 @@ ESPdLib is an Arduino library that runs the [Pure Data](https://puredata.info/) 
 ```
 ESPdLib/
 ├── library.properties              # Arduino library metadata
+├── PD-LICENSE.txt                  # License for vendored Pd 0.57.1
 ├── ESPdLib-Documentation.md          # This file
 ├── src/
 │   ├── ESPdLib.h                     # Public C++ API (the main interface)
@@ -73,8 +74,8 @@ ESPdLib/
 │           ├── s_stuff.h             #  │ 21 Pd header files (pristine, unmodified)
 │           ├── ...                   # ─┘
 │           ├── d_arithmetic.inc      # ─┐
-│           ├── d_array.inc           #  │ 106 Pd source files renamed .c → .inc
-│           ├── ...                   #  │ (pristine copies from pd-0.56-2/src/)
+│           ├── d_array.inc           #  │ 108 Pd source files renamed .c → .inc
+│           ├── ...                   #  │ (pristine copies from pd-0.57/src/)
 │           └── z_ringbuffer.inc      # ─┘
 ├── examples/
 │   ├── EmbeddedPatch/               # Embedded Pd patch and optional audio-device setup
@@ -401,13 +402,19 @@ The SimpleExample sketch supports hot-swapping patches via the Arduino Serial Mo
 
 ## Updating the Pd Engine Version
 
-When a new version of Pure Data is released (e.g. `pd-0.57-0`):
+The vendored engine was updated from Pd 0.56.2 to the supplied Pd 0.57.1
+source tree. The 21 headers and 108 `.inc` files are unmodified copies; the two
+new SGI audio/MIDI platform sources are present but intentionally have no
+ESP32 wrappers. Pd 0.57 added GUI lock calls, so the ESP32 headless stubs now
+provide no-op `pdgui_lock()` and `pdgui_unlock()` implementations.
+
+For a future Pure Data release:
 
 ### Step 1: Run the update script
 
 ```bash
 cd ESPdLib
-./scripts/update_pd.sh /path/to/pd-0.57-0
+./scripts/update_pd.sh /path/to/new/pd-source-tree
 ```
 
 This replaces all `.inc` and `.h` files in `src/pure_data/src/` with the new version's sources.
@@ -427,7 +434,9 @@ ls src/pure_data/src/*.inc | sed 's/.*\///' | sed 's/\.inc//' | sort > /tmp/sour
 diff /tmp/wrappers.txt /tmp/sources.txt
 ```
 
-For each **new** source file (e.g. `d_newdsp.inc`), create a wrapper:
+For each **new source needed by the embedded Pd build** (e.g. `d_newdsp.inc`),
+create a wrapper. Do not wrap platform-specific desktop audio, MIDI, or GUI
+sources that ESPdLib does not use:
 
 ```c
 // src/pure_data/pd_d_newdsp.c
@@ -514,7 +523,7 @@ The audio task core is auto-detected at compile time:
 You can override the default with `config.audioTaskCore = 0;` if needed.
 
 **Requirements:**
-- Arduino-ESP32 core **v3.x** (based on ESP-IDF 5.x) — needed for the `driver/i2s_std.h` API
+- Arduino-ESP32 core **v3.x**; all 10 examples also compile on ESP32-S3 with core **4.0.0**. This compile check does not establish runtime audio compatibility.
 - I2S pins must match your specific board/variant
 
 ### PSRAM Support

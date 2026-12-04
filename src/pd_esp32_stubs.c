@@ -31,6 +31,10 @@
 
 void sys_vgui(const char *format, ...) {}
 void sys_gui(const char *s) {}
+/* Pd 0.57 GUI message helpers call these even in the headless build.
+   The desktop implementation protects its GUI socket, which ESPdLib omits. */
+void pdgui_lock(void) {}
+void pdgui_unlock(void) {}
 
 int sys_havegui(void) { return 0; }
 int sys_havetkproc(void) { return 0; }

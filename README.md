@@ -119,7 +119,7 @@ real-time audio processing.
 ## Requirements
 
 - Arduino IDE 2.x
-- Arduino-ESP32 core v3.x (ESP-IDF 5.x based)
+- Arduino-ESP32 core v3.x; the examples have also been compile-checked with core 4.0.0 on ESP32-S3
 - LittleFS partition in flash (default partition schemes include one)
 
 ## Documentation
@@ -129,3 +129,4 @@ See [ESPdLib-Documentation.md](ESPdLib-Documentation.md) for the full API refere
 ## License
 
 Based on Pure Data by Miller Puckette. Pd is released under the BSD license.
+The vendored Pd 0.57.1 license is included in [PD-LICENSE.txt](PD-LICENSE.txt).

@@ -6,6 +6,8 @@
 
 #include "m_pd.h"
 #include "m_imp.h"
+#include <math.h>
+#include "m_private_utils.h"
 #include "s_stuff.h"
 #ifdef _WIN32
 #include <windows.h>
@@ -87,8 +89,11 @@ void clock_unset(t_clock *x)
     /* set the clock to call back at an absolute system time */
 void clock_set(t_clock *x, double setticks)
 {
-    if (setticks < pd_this->pd_systime) setticks = pd_this->pd_systime;
     clock_unset(x);
+        /* a NaN time never comes; leave the clock unset rather than let it
+        fire now, which a self-rescheduling clock would repeat forever */
+    if (isnan(setticks)) return;
+    if (setticks < pd_this->pd_systime) setticks = pd_this->pd_systime;
     x->c_settime = setticks;
     if (pd_this->pd_clock_setlist &&
         pd_this->pd_clock_setlist->c_settime <= setticks)
@@ -190,6 +195,7 @@ void glob_audiostatus(void)
     /* rewrite me */
 }
 
+static atomic_int sched_xrunsamples;
 static int sched_diored;
 static int sched_dioredtime;
 static int sched_meterson;
@@ -207,6 +213,11 @@ void sys_log_error(int type)
         sched_diored = 1;
     }
     sched_dioredtime = sched_counter + APPROXTICKSPERSEC;
+}
+
+void sys_reportxrun(int nsamples)
+{
+    atomic_int_fetch_add(&sched_xrunsamples, nsamples);
 }
 
 static int sched_lastinclip, sched_lastoutclip,
@@ -434,7 +445,7 @@ int (*sys_idlehook)(void);
 int sched_idletask(void)
 {
     static int sched_nextmeterpolltime, sched_nextpingtime;
-    int rtn = 0;
+    int rtn = 0, xrunsamples;
     sys_lock();
     if (sys_pollgui())
         rtn = 1;
@@ -449,6 +460,19 @@ int sched_idletask(void)
         glob_watchdog(0);
             /* ping every 2 seconds */
         sched_nextpingtime = sched_counter + 2 * APPROXTICKSPERSEC;
+    }
+
+        /* check for xruns */
+    xrunsamples = atomic_int_exchange(&sched_xrunsamples, 0);
+    if (xrunsamples > 0)
+    {
+        t_pd *x;
+        sys_lock();
+        sys_log_error(ERR_DATALATE);
+        x = gensym("pd-xrun")->s_thing;
+        if (x)
+            pd_float(x, xrunsamples);
+        sys_unlock();
     }
 
         /* clear the "DIO error" warning 1 sec after it flashes */
@@ -492,9 +516,12 @@ static void m_pollingscheduler(void)
         sys_addhist(2);
         while (!sys_quit)   /* inner loop runs until it can transfer audio */
         {
-            int timeforward; /* SENDDACS_YES if audio was transferred, SENDDACS_NO if not,
-                                or SENDDACS_SLEPT if yes but time elapsed during xfer */
+            int timeforward; /* SENDDACS_YES if audio was transferred,
+                               SENDDACS_NO if not, or SENDDACS_SLEPT if yes
+                               but time elapsed during xfer */
             sys_unlock();
+            static int was_senddacs_no;  /* got SENDDACS_NO on previous pass */
+            static int warnedstuckaudio; /* already printed a warning */
             if (sched_useaudio == SCHED_AUDIO_NONE)
             {
                     /* no audio; use system clock */
@@ -510,6 +537,39 @@ static void m_pollingscheduler(void)
             }
             else
                 timeforward = sys_send_dacs();
+
+                /* 0.57 - sometimes s_audio_jack hangs, always returning
+                SENDDACS_NO so that Pd itself hangs.  I don't know how to
+                reproduce the problem reliably.  Here we check if
+                audio has been hung for longer than a second and if so,
+                just start lying that audio is in fact running through.
+                If at anytime the audio restarts revert to normal */
+            if (timeforward == SENDDACS_NO)
+            {
+                static double unblocktime;
+                if (was_senddacs_no)
+                {
+                        /* previously got NO, so unblocktime is set */
+                    if (sys_getrealtime() > unblocktime)
+                    {
+                        if (!warnedstuckaudio)
+                        {
+                            post("proceeding despite stuck audio....");
+                            warnedstuckaudio = 1;
+                        }
+                        timeforward = SENDDACS_YES;  /* just lie about it */
+                        unblocktime = sys_getrealtime() +
+                            (STUFF->st_schedblocksize/STUFF->st_dacsr);
+                    }
+                }
+                else
+                {
+                        /* first time NO: will unblock after 1 second */
+                    unblocktime = sys_getrealtime() + 1.;
+                }
+                was_senddacs_no = 1;
+            }
+            else was_senddacs_no = warnedstuckaudio = 0;
             sys_addhist(3);
                 /* test for idle; if so, do graphics updates. */
             if (timeforward != SENDDACS_YES && !sched_idletask())

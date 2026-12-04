@@ -15,7 +15,7 @@ set -e
 
 if [ -z "$1" ]; then
     echo "Usage: $0 /path/to/pd-source-directory"
-    echo "Example: $0 ../../pd-0.57-0"
+    echo "Example: $0 /path/to/pd-source-tree"
     exit 1
 fi
 

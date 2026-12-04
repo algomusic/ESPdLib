@@ -29,6 +29,13 @@
 #define DEVDESCSIZE 128
 #define MAXBLOCKSIZE 2048
 
+static int lie_dacs_busy;
+
+void glob_foo(void *dummy, t_symbol *s, int argc, t_atom *argv)
+{
+    lie_dacs_busy = argc;
+}
+
     /* exported variables */
 int sys_schedadvance;   /* scheduler advance in microseconds */
 
@@ -325,6 +332,11 @@ void sys_do_close_audio(void)
         esd_close_audio();
     else
 #endif
+#ifdef USEAPI_SGI
+    if (sys_audioapiopened == API_SGI)
+        sgi_close_audio();
+    else
+#endif
 #ifdef USEAPI_DUMMY
     if (sys_audioapiopened == API_DUMMY)
         dummy_close_audio();
@@ -434,10 +446,18 @@ void sys_do_reopen_audio(void)
     else
 #endif
 #ifdef USEAPI_ESD
-    if (as.a_api == API_ALSA)
+    if (as.a_api == API_ESD)
         outcome = esd_open_audio(as.a_nindev, as.a_indevvec,
             as.a_nindev, as.a_chindevvec, as.a_noutdev,
                 as.a_outdevvec, as.a_noutdev, as.a_choutdevvec, as.a_srate);
+    else
+#endif
+#ifdef USEAPI_SGI
+    if (as.a_api == API_SGI)
+        outcome = sgi_open_audio(
+            as.a_nindev, as.a_indevvec, as.a_nindev, as.a_chindevvec,
+            as.a_noutdev, as.a_outdevvec, as.a_noutdev, as.a_choutdevvec,
+            as.a_srate);
     else
 #endif
 #ifdef USEAPI_DUMMY
@@ -510,6 +530,8 @@ int sys_try_reopen_audio(void)
 
 int sys_send_dacs(void)
 {
+    if (lie_dacs_busy)  /* stress test - LATER get rid of this */
+        return (SENDDACS_NO);
 #ifdef USEAPI_PORTAUDIO
     if (sys_audioapiopened == API_PORTAUDIO)
         return (pa_send_dacs());
@@ -543,6 +565,11 @@ int sys_send_dacs(void)
 #ifdef USEAPI_ESD
     if (sys_audioapiopened == API_ESD)
         return (esd_send_dacs());
+    else
+#endif
+#ifdef USEAPI_SGI
+    if (sys_audioapiopened == API_SGI)
+        return (sgi_send_dacs());
     else
 #endif
 #ifdef USEAPI_DUMMY
@@ -637,6 +664,14 @@ void sys_get_audio_devs(char *indevlist, int *nindevs,
     if (api == API_ESD)
     {
         esd_getdevs(indevlist, nindevs, outdevlist, noutdevs, canmulti,
+            maxndev, devdescsize);
+    }
+    else
+#endif
+#ifdef USEAPI_SGI
+    if (api == API_SGI)
+    {
+        sgi_getdevs(indevlist, nindevs, outdevlist, noutdevs, canmulti,
             maxndev, devdescsize);
     }
     else
@@ -920,6 +955,9 @@ static t_apientry audio_apilist[] = {
 #ifdef USEAPI_ESD
     {"ESD",  API_ESD},
 #endif
+#ifdef USEAPI_SGI
+    {"sgi", API_SGI},
+#endif
 #ifdef USEAPI_DUMMY
     {"dummy", API_DUMMY},
 #endif
@@ -946,14 +984,14 @@ void sys_get_audio_apis(char *buf)
 /* convert a device name to a (1-based) device number.  (Output device if
 'output' parameter is true, otherwise input device).  Negative on failure. */
 
-int sys_audiodevnametonumber(int output, const char *name)
+int sys_audioapidevnametonumber(int output, int api, const char *name)
 {
     char indevlist[MAXNDEV*DEVDESCSIZE], outdevlist[MAXNDEV*DEVDESCSIZE];
     int nindevs = 0, noutdevs = 0, i, canmulti, cancallback;
 
     sys_get_audio_devs(indevlist, &nindevs, outdevlist, &noutdevs,
         &canmulti, &cancallback, MAXNDEV, DEVDESCSIZE,
-            audio_nextsettings.a_api);
+            api);
 
     if (output)
     {
@@ -988,11 +1026,16 @@ int sys_audiodevnametonumber(int output, const char *name)
     return (-1);
 }
 
+int sys_audiodevnametonumber(int output, const char *name)
+{
+    return sys_audioapidevnametonumber(output, audio_nextsettings.a_api, name);
+}
+
 /* convert a (1-based) device number to a device name.  (Output device if
 'output' parameter is true, otherwise input device).  Empty string on failure.
 */
 
-void sys_audiodevnumbertoname(int output, int devno, char *name, int namesize)
+void sys_audioapidevnumbertoname(int output, int api, int devno, char *name, int namesize)
 {
     char indevlist[MAXNDEV*DEVDESCSIZE], outdevlist[MAXNDEV*DEVDESCSIZE];
     int nindevs = 0, noutdevs = 0, canmulti, cancallback;
@@ -1003,11 +1046,15 @@ void sys_audiodevnumbertoname(int output, int devno, char *name, int namesize)
     }
     sys_get_audio_devs(indevlist, &nindevs, outdevlist, &noutdevs,
         &canmulti, &cancallback, MAXNDEV, DEVDESCSIZE,
-            audio_nextsettings.a_api);
+            api);
     if (output && (devno < noutdevs))
         strncpy(name, outdevlist + devno * DEVDESCSIZE, namesize);
     else if (!output && (devno < nindevs))
         strncpy(name, indevlist + devno * DEVDESCSIZE, namesize);
     else *name = 0;
     name[namesize-1] = 0;
+}
+void sys_audiodevnumbertoname(int output, int devno, char *name, int namesize)
+{
+    sys_audioapidevnumbertoname(output, audio_nextsettings.a_api, devno, name, namesize);
 }

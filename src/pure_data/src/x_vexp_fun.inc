@@ -92,6 +92,19 @@
 # define strncasecmp _strnicmp
 #endif
 
+#ifndef PD_INLINE
+/* for the Max case */
+# if defined(__cplusplus)
+#  define PD_INLINE inline
+# else
+#  if (__STDC_VERSION__ >= 199901L)
+#   define PD_INLINE static inline
+#  else
+#   define PD_INLINE static
+#  endif
+# endif
+#endif
+
 struct ex_ex *ex_eval(struct expr *expr, struct ex_ex *eptr,
                                                 struct ex_ex *optr, int i);
 

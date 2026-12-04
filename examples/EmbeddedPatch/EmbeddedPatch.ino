@@ -4,6 +4,9 @@
  * Embeds a Pd patch as a string in the sketch and writes it to LittleFS
  * at runtime, so no separate data/ upload step is needed.
  *
+ * Arduino IDE settings:
+ * - Partition Scheme to one with SPIFFS, e.g. “8M with spiffs (3MB APP/1.5MB SPIFFS)"
+ *
  * Hardware:
  *   - By default: ESP32 with a no-setup I2S DAC like the PCM5102 or MAX9837 on pins BCLK=38, WS=39, DOUT=40
  *   - Optional ES8311 DAC, ES7210 microphones, and TCA9555 amplifier that require setup over i2c. These devices 

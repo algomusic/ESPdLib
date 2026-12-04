@@ -207,7 +207,7 @@ typedef struct _asciiargs
 
 static int ascii_hasextension(const char *filename, size_t size)
 {
-    int len = strnlen(filename, size);
+    int len = pd_strnlen(filename, size);
     if (len >= 5 && !strncmp(filename + (len - 4), ".txt", 4))
         return 1;
     return 0;
@@ -215,7 +215,7 @@ static int ascii_hasextension(const char *filename, size_t size)
 
 static int ascii_addextension(char *filename, size_t size)
 {
-    size_t len = strnlen(filename, size);
+    size_t len = pd_strnlen(filename, size);
     if (len + 4 >= size)
         return 0;
     strcpy(filename + len, ".txt");
@@ -2552,14 +2552,14 @@ static void *writesf_child_main(void *zz)
 #endif
                 goto bail;
             }
+                /* copy back into the instance structure. */
+            soundfile_copy(&x->x_sf, &sf);
                 /* check if another request has been made; if so, field it */
             if (x->x_requestcode != REQUEST_BUSY)
                 continue;
 #ifdef DEBUG_SOUNDFILE_THREADS
             fprintf(stderr, "writesf~: 6\n");
 #endif
-                /* copy back into the instance structure. */
-            soundfile_copy(&x->x_sf, &sf);
             x->x_fifotail = 0;
             x->x_frameswritten = 0;
                 /* in a loop, wait for the fifo to have data and write it
@@ -2671,6 +2671,8 @@ static void *writesf_child_main(void *zz)
                      x->x_sf.sf_fd = -1;
                  }
                  sfread_cond_signal(&x->x_answercondition);
+                     /* don't retry on a "close" with data left in the fifo */
+                 break;
             }
         }
         else if (x->x_requestcode == REQUEST_CLOSE ||

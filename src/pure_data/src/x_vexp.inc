@@ -370,7 +370,7 @@ ex_lex(struct expr *expr, long int *n)
 {
         struct ex_ex *list_arr;
         struct ex_ex *exptr, *p;
-        static struct ex_ex tmpnodes[EX_MINODES];
+        static PERTHREAD struct ex_ex tmpnodes[EX_MINODES];
         long non = 0;           /* number of nodes */
         long maxnode = 0;
         int reallocated = 0;      /* did we reallocate the tmp buffer */
@@ -2337,13 +2337,13 @@ ex_print(struct ex_ex *eptr)
                         post("$f%ld ", eptr->ex_int + 1);
                         break;
                 case ET_SI:
-                        post("$s%lx ", (long) eptr->ex_ptr + 1);
+                        post("$s%lx ", eptr->ex_ptr + 1);
                         break;
                 case ET_VI:
-                        post("$v%lx ", (long) eptr->ex_vec);
+                        post("$v%lx ", eptr->ex_vec);
                         break;
                 case ET_VEC:
-                        post("vec = %ld ", (long) eptr->ex_vec);
+                        post("vec = %ld ", (t_int) eptr->ex_vec);
                         break;
                 case ET_YOM1:
                 case ET_YO:

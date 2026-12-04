@@ -7,6 +7,9 @@
  * Patch signal flow:
  *   [r freq] -> [osc~] -> [*~ amp] -> [dac~]
  *
+ * Arduino IDE settings:
+ * - Partition Scheme to one with SPIFFS, e.g. “8M with spiffs (3MB APP/1.5MB SPIFFS)"
+ *
  * Hardware:
  *   - ESP32 board
  *   - I2S DAC (e.g., MAX98357A or PCM5102)
