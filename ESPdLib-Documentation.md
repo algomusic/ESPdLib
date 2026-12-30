@@ -5,7 +5,7 @@ ESPdLib is an Arduino library that runs the [Pure Data](https://puredata.info/) 
 ## What It Does
 
 - Runs `.pd` patch files on an ESP32 with real-time audio output via I2S
-- Patches are stored on LittleFS (ESP32 flash filesystem) and can be hot-swapped at runtime
+- Patches can be bundled in firmware or stored on LittleFS and switched at runtime
 - Arduino code can send values to Pd `[receive]` objects (e.g. from sensors, pots, GPIO)
 - Pd patches can send values back to Arduino via `[send]` objects and callbacks
 - Audio processing runs on a dedicated FreeRTOS task at high priority
@@ -80,16 +80,24 @@ ESPdLib/
 ├── examples/
 │   ├── EmbeddedPatch/               # Embedded Pd patch and optional audio-device setup
 │   ├── ASineTone/                   # Simple Pd patch playback
+│   ├── OrganelleSProto/            # Organelle Pd conversion, MIDI and SD
+│   ├── AutoAbstraction/             # Firmware parent patch and square.pd
+│   ├── AutoSinewave/               # Firmware patches, no filesystem partition
 │   ├── SimpleSinewave/              # Pd patch playback
 │   ├── SimplePhasor/                # Pd patch playback
 │   ├── SimpleSequence/              # Pd sequencing example
 │   ├── GpioControl/                 # GPIO control example
+│   ├── PatchStressTest/            # Generated workloads and resource diagnostics
 │   ├── Abstraction/                 # Pd abstraction loading example
 │   ├── SwitchPatches/               # LittleFS patch switching
 │   ├── ASineTone_DAC/               # ESP32 internal DAC output
 │   └── SubPatch_DAC/                # Internal DAC and subpatch example
 └── scripts/
     ├── update_pd.sh                 # Update Pd sources from a new version
+    ├── organelle_to_sproto.py     # Convert main.pd and stage SD assets
+    ├── auto_patches.py             # Bundle data/ recursively for /espd
+    ├── install_patch_hook.py       # Opt-in Arduino prebuild hook
+    ├── generate_stress_patches.py  # Create benchmark data/ files
     ├── upload_patch.py              # Send .pd files to ESP32 over serial
     └── embed_patches.py             # (Optional) generate embedded patch header
 ```
@@ -169,14 +177,16 @@ config.es8311VolumeDb = -6;        // ES8311 hardware output level
 config.audioTaskCore = 1;         // FreeRTOS core for audio
 config.audioTaskPriority = 20;    // Task priority (high)
 config.audioTaskStack = 8192;     // Stack size in bytes
-config.usePSRAM = true;           // Route large allocations to PSRAM
+config.patchLoadStack = 0;        // Caller stack, or temporary task size in bytes
+config.usePSRAM = false;          // Opt into tuning global allocation preferences
 config.psramMinAllocSize = 512;   // Threshold in bytes (default 512)
+config.patchLoadPsramMinAllocSize = -1; // Optional lower threshold during openPatch()
 
 Pd.begin(config);                 // Initialize everything
 Pd.end();                         // Shutdown and release resources
 ```
 
-The external-I2S examples define editable `USE_ES8311_CODEC`,
+The external-I2S examples define beginner-editable `USE_ES8311_CODEC`,
 `USE_ES7210_MIC`, and `USE_TCA9555_AMP` switches, all set to `false` by
 default. They copy these values into `Config`. `USE_WAVESHARE_PINOUT` separately
 selects the Waveshare ESP32-S3-AUDIO-Board wiring (BCLK=13, WS=14, DOUT=16,
@@ -222,14 +232,14 @@ disabled-by-default configuration example.
 ### Patch Management
 
 ```cpp
-void* patch = Pd.openPatch("my-patch.pd");        // Load from LittleFS
+void* patch = Pd.openPatch("my-patch.pd");        // Default root, LittleFS or firmware
 void* patch = Pd.openPatch("my-patch.pd", "/sd");  // Load from SD card mount
-Pd.closePatch(patch);                               // Close/unload
+if (Pd.closePatch(patch)) patch = nullptr;          // Keep handle on failure
 ```
 
 ### Sending Messages TO Pd
 
-These are thread-safe — call from `loop()` or any task. Messages are queued and delivered to Pd before each audio tick.
+Use a single sending task, normally `loop()`. Messages are queued and delivered to Pd before each audio tick.
 
 ```cpp
 Pd.sendFloat("freq", 440.0);        // → Pd [r freq] receives 440
@@ -237,9 +247,18 @@ Pd.sendBang("trigger");             // → Pd [r trigger] receives bang
 Pd.sendSymbol("mode", "square");    // → Pd [r mode] receives "square"
 ```
 
+### MIDI input
+
+`Pd.sendMidi(0x90, 60, 100)` queues a note on channel 1.
+Use `Pd.sendMidi(0x80, 60, 0)` to release it. Channel voice messages feed
+the corresponding Pd input objects and `midiin`. Realtime bytes feed
+`midirealtimein`. The return value is false for invalid data or a full
+queue. The sketch handles serial parsing. See the
+[sProto converter guide](organelle/README.md) for MIDI16 and SD setup.
+
 ### Receiving Messages FROM Pd
 
-Callbacks fire from the audio task thread. Keep them fast.
+Callbacks run on the task executing Pd. Keep them fast.
 
 ```cpp
 Pd.onFloat([](const char* source, float value) {
@@ -268,8 +287,8 @@ Pd.writeArray("my-table", 0, buf, 128);   // Write 128 samples to Pd array
 ### Filesystem Helpers
 
 ```cpp
-Pd.listPatches();                  // Print all .pd files on LittleFS to Serial
-Pd.patchExists("my-patch.pd");    // Returns true if file exists on LittleFS
+Pd.listPatches();                  // List patches in the configured root
+Pd.patchExists("my-patch.pd");    // Check the configured root
 ```
 
 ### Serial Patch Upload
@@ -283,8 +302,19 @@ Pd.processSerial();
 
 ```cpp
 Pd.isRunning();    // true if audio task is active
-Pd.getCpuLoad();   // Fraction of audio deadline used (0.0 - 1.0+)
+Pd.getCpuLoad();          // Latest fraction of the block deadline
+Pd.getAverageCpuLoad();   // Smoothed fraction
+Pd.getPeakCpuLoad();      // Highest fraction since reset
+Pd.getAudioOverruns();    // Blocks whose processing exceeded the deadline
+Pd.resetAudioStats();     // Restart statistics on the next audio block
+Pd.getDroppedMessages();  // Queue overflows since begin()
+Pd.printMemoryStats();    // Print heap, stack and last open timing from loop()
 ```
+
+Load includes sample conversion, message delivery and DSP. It excludes blocking
+audio I/O and time waiting for the Pd mutex. An overrun is a processing-time
+estimate, not a hardware underrun count. The average starts as an arithmetic
+mean and uses exponential smoothing with weight 1/1024 after 1024 blocks.
 
 ## Thread Safety
 
@@ -313,10 +343,11 @@ patches with abstractions). This is expected — the graph can't be performed
 while it's being rebuilt. The mutex uses priority inheritance, so the
 high-priority audio task boosts the loop task to finish the load promptly.
 
-Callbacks (`onFloat`, `onBang`, `onPrint`) fire from the audio task while it
-holds the lock. Calling `openPatch()`/`writeArray()`/etc. from inside a callback
-is safe (the mutex is recursive) but keep callbacks fast — you are inside the
-audio deadline.
+Callbacks run on the audio task during playback and can also run on the task
+opening a patch, for example during `[loadbang]`. Defer patch changes and
+shutdown to `loop()`. With a temporary stack configured, open and close reject
+calls made while the caller holds the Pd mutex. Close patches before `end()`
+and serialize lifecycle calls with other sketch operations.
 
 ## Pd Patch Design for ESP32
 
@@ -348,11 +379,81 @@ Key constraints:
 - No `[netsend]`/`[netreceive]` — networking objects are excluded
 - No FFT objects (`[rfft~]`, `[ifft~]`, etc.) — FFT is excluded to save code space
 - No external libraries (`[declare -lib ...]`) — binary externals (`.so`/`.dll`) can't be dynamically loaded
-- `.pd` abstractions **are** supported — any object referenced by name that has a matching `<name>.pd` file will be loaded. The abstraction file must be uploaded to LittleFS alongside the parent patch (same directory, or a directory added via the Pd search path). See the `Abstraction` example.
+- `.pd` abstractions **are** supported — any object referenced by name that has a matching `<name>.pd` file will be loaded. Include the abstraction in the firmware bundle or upload it to LittleFS alongside the parent patch (same directory, or a directory added via the Pd search path). See the `Abstraction` example.
 
 ## Getting Patches onto the ESP32
 
-### Method 1: LittleFS Upload Tool (Recommended)
+### Firmware patch storage
+
+`AutoSinewave` plays the same patch as `SimpleSinewave`. Save the sketch on
+disk, check the I2S pins, then use the normal Arduino Upload command. The
+sketch prints the bundled filenames and sizes at 115200 baud. Its firmware
+contains the patch data, so it runs without a `spiffs` partition.
+
+[AutoAbstraction](examples/AutoAbstraction/AutoAbstraction.ino) bundles
+`abstraction-demo.pd` and `square.pd`. The sketch opens only the parent.
+Pd loads the [square] abstraction from the same firmware directory.
+
+**One-time setup.** Close Arduino IDE. From the ESPdLib root, run the
+installer with the path to the active ESP32 core directory containing
+`platform.txt`. For example, on macOS with Arduino-ESP32 4.0.0 run
+
+```sh
+CORE="$HOME/Library/Arduino15/packages/esp32/hardware/esp32/4.0.0"
+python3 scripts/install_patch_hook.py "$CORE"
+```
+
+Restart the IDE. The installer adds one prebuild recipe to
+`platform.local.txt`. It uses the installed Python and generator paths.
+Remove the hook with `python3 scripts/install_patch_hook.py --remove "$CORE"`
+before moving the library, then reinstall at the new location. Reinstall
+after a board package upgrade. Use a clean build when changing hook setups.
+
+**Sketch setup.** Copy `examples/AutoSinewave/ESPdAuto.h` into the sketch
+folder and create a `data/` directory next to it. The header opts in to
+recursive bundling of saved `.pd` files. The hook generates
+`espd_patches.h` inside the build cache, leaving the originals untouched.
+
+```cpp
+#include <ESPdLib.h>
+#include "ESPdAuto.h"
+
+void setup() {
+    Serial.begin(115200);
+    ESPdLib::Config config;
+    config.embeddedPatches = &espd_auto::bundle;
+    // Configure I2S pins for your board here.
+    if (!Pd.begin(config)) return;
+    Pd.listPatches();
+    if (!Pd.openPatch("main.pd")) Serial.println("Could not load main.pd");
+}
+
+void loop() { delay(20); }
+```
+
+**Manual alternative.** Without the hook, run
+`python3 scripts/auto_patches.py /path/to/Sketch` whenever the data changes.
+This writes `espd_patches.h` beside the sketch. The older `embed_patches.py`
+script produces a different format for sketches that write to LittleFS.
+
+**File lookup.** Each relative path under `data/` becomes a read-only file
+under `/espd`. Keep abstractions next to the parent or reference their
+subdirectory in Pd. For a nested main patch, use
+`Pd.openPatch("main.pd", "/espd/synth")`. The filesystem supports eight
+simultaneous file handles. Pd closes a file after reading it and before
+evaluating child abstractions. The bundle consumes application flash and
+Pd still needs RAM for parsing and DSP. Audio samples and other file types
+are excluded. Keep any custom bundle and its buffers alive until `Pd.end()`.
+
+**Writable files.** With a bundle, `Pd.begin()` skips LittleFS by default.
+Set `config.mountLittleFSAlongside = true` to also enable LittleFS and serial
+uploads. This needs a compatible partition and retains the existing
+format-on-mount-failure behavior. Open a writable-storage patch explicitly
+with `Pd.openPatch("other.pd", "/littlefs")`. The default open, list and
+existence checks still use firmware. With no bundle configured, LittleFS
+remains the default.
+
+### Method 1: LittleFS Upload Tool
 
 1. Install the Arduino LittleFS upload plugin:
    ```bash
@@ -379,15 +480,21 @@ python3 scripts/upload_patch.py /dev/cu.usbmodem* my-patch.pd
 python3 scripts/upload_patch.py /dev/cu.usbmodem* data/*.pd   # upload all
 ```
 
-The sketch must call `Pd.processSerial()` in `loop()` for this to work.
+Poll `Pd.processSerial()` frequently from `loop()`. The uploader sends a
+normalized byte count with `PATCH_SIZE` before `PATCH_BEGIN filename.pd`.
+Legacy transfers without a size still work. Use root-level .pd filenames.
+The receiver writes 191-byte fragments to `/.espd-upload.tmp`, checks the
+optional length and final semicolon, then renames the file at `PATCH_END`.
+Allow free space for the temporary copy. An idle transfer expires after ten
+seconds of inactivity when polled. These checks do not validate Pd syntax.
 
 ### Method 3: Embedded Fallback
 
-A default `simple-sinewave.pd` patch is embedded as a C string in the SimpleExample sketch. If no `.pd` files exist on LittleFS at boot, this patch is auto-written. This ensures the board always produces audio out of the box.
+A default `simple-sinewave.pd` patch is embedded as a C string in the SwitchPatches sketch. If no `.pd` files exist on LittleFS at boot, this patch is auto-written. This ensures the board always produces audio out of the box.
 
 ## Runtime Patch Switching
 
-The SimpleExample sketch supports hot-swapping patches via the Arduino Serial Monitor:
+The SwitchPatches sketch supports hot-swapping patches via the Arduino Serial Monitor:
 
 1. Open Serial Monitor (115200 baud)
 2. At startup, available patches are listed with numbers:
@@ -485,6 +592,7 @@ New Pd versions may:
 #define PD_HEADLESS           // No GUI
 #define SYMTABHASHSIZE 512    // Reduced symbol table (saves RAM)
 #define PD_NO_FFT             // Exclude FFT objects
+#define list_new espd_pd_list_new  // Avoid ESP32 Bluetooth linker collision
 #define lstat stat            // ESP32 newlib has no lstat
 #define signal(sig, handler) ((void)(sig), (void)(handler), (void (*)(int))0)
                               // ESP32 newlib declares but doesn't link signal()
@@ -499,7 +607,7 @@ Typical build (ESP32-S3, Arduino IDE):
 
 ### Partition Scheme
 
-Use a partition scheme with a LittleFS/SPIFFS partition. In Arduino IDE:
+Firmware-only bundles need enough application space and no filesystem partition. For LittleFS, use a partition scheme with a LittleFS/SPIFFS partition. In Arduino IDE:
 Tools → Partition Scheme → "Default 4MB with spiffs (1.2MB APP/1.5MB SPIFFS)"
 
 Despite the name mentioning "spiffs", LittleFS uses the same partition.
@@ -523,7 +631,7 @@ The audio task core is auto-detected at compile time:
 You can override the default with `config.audioTaskCore = 0;` if needed.
 
 **Requirements:**
-- Arduino-ESP32 core **v3.x**; all 10 examples also compile on ESP32-S3 with core **4.0.0**. This compile check does not establish runtime audio compatibility.
+- Arduino-ESP32 core **v3.x**; core **4.0.0** is also used for compile checks. This compile check does not establish runtime audio compatibility.
 - I2S pins must match your specific board/variant
 
 ### PSRAM Support
@@ -543,19 +651,18 @@ to handle larger patches with big `[table]`/`[array]` objects, long delay lines,
 
 **How it works:**
 
-When enabled, `begin()` calls `heap_caps_malloc_extmem_enable()` which tells ESP-IDF's
-heap allocator to place any `malloc()` allocation >= the threshold size into PSRAM. Since
-Pd uses `malloc()` internally (via `getbytes()`), this automatically routes large Pd
-allocations (arrays, tables, audio buffers) to PSRAM while keeping small, frequently-accessed
-structures (object pointers, DSP graph nodes) in fast internal SRAM.
+On a PSRAM-equipped board, `usePSRAM = true` calls
+`heap_caps_malloc_extmem_enable()` to set an application-wide allocation
+preference. The default is false, leaving the core policy unchanged.
+The allocator can fall back to another heap. The preference persists after
+`end()`. Task stacks normally require internal RAM.
 
 **What benefits from PSRAM:**
 - Pd `[table]` and `[array]` objects (wavetables, sample buffers)
 - `[delwrite~]` / `[delread~]` delay lines
 - Large symbol tables from complex patches
-- Audio task stack (if `audioTaskStack` is set large)
 
-**What stays in internal SRAM** (automatically, due to small allocation size):
+**Usually preferred in internal SRAM at the 512-byte threshold**
 - Per-object structs (~50-200 bytes each)
 - DSP graph connections
 - Signal vectors for the current block (64 × 4 bytes = 256 bytes per signal)
@@ -608,29 +715,49 @@ float freq = (prevFreq * 9 + newReading) / 10.0;  // Simple low-pass filter
 ## Abstractions
 
 ESPdLib loads `.pd` abstractions — objects referenced by name (e.g. `[square]`)
-that resolve to a matching `square.pd` file. The abstraction file must be on
-LittleFS in the same directory as the parent patch (or on a directory added to
+that resolve to a matching `square.pd` file. The abstraction file must be in
+the firmware bundle or on LittleFS in the same directory as the parent patch (or on a directory added to
 the Pd search path). See the `Abstraction` example. Two things bite in practice:
 
-### Increase the loop task stack before loading abstractions
+### Size the stack for nesting depth
 
-`openPatch()` runs **synchronously on the Arduino `loopTask`**, whose default
-stack is only 8 KB. Abstraction instantiation recurses through libpd's
-`binbuf_evalfile` (one level per nesting depth), and nested or multiple
-abstractions overflow that 8 KB stack — typically a `Guru Meditation` /
-stack-canary crash *inside* `openPatch()`.
-
-Fix: raise the loop task stack at the top of your sketch, **outside** any
-function:
+`openPatch()` and `closePatch()` are synchronous. By default they use the
+calling task. The usual 8 KB loop stack can overflow during recursive loading.
+For nested patches try this before `Pd.begin(config)`.
 
 ```cpp
-SET_LOOP_TASK_STACK_SIZE(64 * 1024);   // 64 KB; abstractions need the headroom
-
-void setup() { ... }
+config.patchLoadStack = 64 * 1024;
 ```
 
-This only affects the task that runs `setup()`/`loop()` (where you call
-`openPatch()`); the audio task uses its own `config.audioTaskStack`.
+A nonzero value requests a temporary FreeRTOS task per open or close.
+Values below 8192 bytes are rejected. 64 KB is a starting point, not a
+guarantee. The task needs contiguous memory even when closing a loaded patch.
+If creation fails, open returns null and close returns false. Keep the handle
+and retry after freeing memory. Idle tasks reclaim the stack after exit.
+Alternatively, leave the setting at zero and reserve a permanent stack with
+`SET_LOOP_TASK_STACK_SIZE(64 * 1024);` at sketch scope.
+
+`Pd.printMemoryStats()` reports free, largest and historical minimum heap
+bytes for internal RAM and available PSRAM. It also reports minimum unused
+audio stack, opener stack sampled after the last open, and Pd open time
+excluding task creation and mutex wait. Stack minima cover the task lifetime.
+
+### Benchmark large patches
+
+1. Upload `examples/PatchStressTest/data/` to LittleFS. The fixtures are
+   included. To regenerate them, run `python3 scripts/generate_stress_patches.py`
+   from the repository root.
+2. Configure the sketch for your pins and PSRAM. Open Serial Monitor at
+   115200 baud with newline termination. These benchmarks are silent.
+3. Send one command at a time. Try `depth1` through `depth16` in powers of
+   two, `voices8` or `dsp8` doubling up to 64, and `array1024`, `array4096`
+   or `array16384`. Send `repeat` for ten open/close cycles of `depth2`.
+4. Record Pd errors and memory before, during and after each run. A handle
+   alone does not prove every object loaded. Stop increasing the workload
+   if stack or heap runs low. Overload can crash the board.
+5. Compare a baseline with PSRAM tuning disabled against thresholds of
+   512, 256, 128, 64 and 32 bytes, rebooting between configurations.
+   Use the same workload and compare peak CPU load and overruns too.
 
 ### Instance count is bounded by internal SRAM, not a config knob
 
@@ -639,6 +766,17 @@ Each abstraction instance is a full sub-canvas: dozens of small allocations
 raise** — you are spending internal SRAM heap (~200–240 KB total), and complex
 or numerous abstractions exhaust it (commonly after only a handful of instances).
 
+For automatic firmware bundles, the build hook records static `delwrite~`
+sizes, including block overlap and resampling in nested canvases. Before
+opening the selected patch, ESPdLib compares these with the largest free
+block and combined free memory. If either limit is exceeded, `openPatch()`
+returns null and prints the requested and available sizes. Reduce delay
+time or overlap, or remove unused effects from the graph.
+
+This estimate excludes other objects, dynamic resizing, unresolved
+abstractions and allocations made during loading. It cannot guarantee that
+the patch will fit. LittleFS and older bundles lack this metadata.
+
 Note that **PSRAM does not help by default**: per-object allocations are smaller
 than the default `psramMinAllocSize` (512 B), so they stay in internal SRAM
 regardless of `config.usePSRAM`. To push more of them into PSRAM, lower the
@@ -646,8 +784,14 @@ threshold:
 
 ```cpp
 config.usePSRAM = true;
-config.psramMinAllocSize = 64;   // route small per-object allocs to PSRAM too
+config.patchLoadPsramMinAllocSize = 32; // Prefer PSRAM for small objects during loading
 ```
+
+The lower threshold applies to allocations across all tasks while Pd opens
+the patch. ESPdLib restores `psramMinAllocSize` after the open call. Existing
+objects keep their allocated memory. The default of `-1` leaves the threshold
+unchanged. `Pd.printMemoryStats()` includes the internal RAM still free
+before the temporary loader stack is released.
 
 This raises the ceiling at the cost of CPU on every object access (worse on
 standard ESP32's slow quad-SPI PSRAM than on the S3's octal-SPI). Measure both
@@ -668,11 +812,14 @@ the only lever. Keep an eye on `Pd.getCpuLoad()` after lowering the threshold.
 
 - **Single Pd instance** — `PDINSTANCE` is not enabled; one Pd engine runs at a time
 - **No FFT** — `[rfft~]`, `[ifft~]`, `[fft~]` objects are excluded
-- **No binary externals** — dynamic library loading (`dlopen`) of compiled `.so`/`.dll` objects is not available on ESP32. **`.pd` abstractions are supported**, however — upload the abstraction `.pd` file to LittleFS alongside the patch that references it. See the [Abstractions](#abstractions) section for the loop-task-stack requirement and instance-count limits.
+- **No binary externals** — dynamic library loading (`dlopen`) of compiled `.so`/`.dll` objects is not available on ESP32. **`.pd` abstractions are supported**, however — bundle the abstraction or upload it to LittleFS alongside the patch that references it. See the [Abstractions](#abstractions) section for the patch stack sizing and instance-count limits.
 - **No networking** — `[netsend]`, `[netreceive]` objects are excluded
-- **No MIDI hardware** — MIDI I/O objects exist but aren't connected to hardware
+- **MIDI** — sketches supply input through `sendMidi()`. Hardware output and SysEx are not implemented.
 - **No GUI** — headless only; use `[r name]`/`[s name]` for all parameter exchange
-- **Message queue capacity** — 64 messages buffered between `loop()` and audio task. If `sendFloat()` is called faster than the audio task drains them, messages are dropped silently.
+- **Message queue capacity** — the ring holds 63 messages in 64 slots by default.
+  One slot distinguishes full from empty. Set the compiler flag
+  `-DESPDLIB_QUEUE_SLOTS=128` for the library build to change capacity.
+  A full queue drops the incoming message and increments `getDroppedMessages()`.
 
 ## Reference Implementation
 

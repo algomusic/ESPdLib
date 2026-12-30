@@ -31,12 +31,6 @@
 #include <ESPdLib.h>
 #include <ESPdLibCodecs.h>
 
-// openPatch() loads abstractions on the Arduino loopTask, and libpd's
-// binbuf_evalfile recurses one level per nesting depth. The default 8 KB
-// loopTask stack can overflow with nested/multiple abstractions, crashing
-// inside openPatch(). Raise it here (must be at file scope, not in setup()).
-SET_LOOP_TASK_STACK_SIZE(64 * 1024);
-
 constexpr bool USE_WAVESHARE_PINOUT = false;
 constexpr bool USE_ES8311_CODEC = false;
 constexpr bool USE_ES7210_MIC = false;
@@ -54,6 +48,7 @@ void setup() {
     delay(1000);
 
     ESPdLib::Config config;
+    config.patchLoadStack = 64 * 1024; // Temporary stack for nested patches
     config.bclkPin = I2S_BCLK_PIN;
     config.wsPin = I2S_WS_PIN;
     config.doutPin = I2S_DOUT_PIN;
